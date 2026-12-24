@@ -42,6 +42,7 @@ GGUF_TRAINABLE_ARCHITECTURES = frozenset(
         "qwen4exp",
         "lfm2moe",
         "gpt-oss",
+        "muse-glimmer",
     }
 )
 
