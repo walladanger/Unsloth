@@ -105,6 +105,9 @@ _PRIVATE_RUNTIME_ROOTS = (
     # The Docker launcher stages the initial admin password here; cloud-init keeps user-data copies here.
     "/run/unsloth",
     "/run/cloud-init",
+    # /run/shm is a link or bind mount onto /dev/shm (same inode), and Landlock rules anchor on the
+    # resolved inode: granting /run/shm would hand out same-UID shared memory through /dev/shm too.
+    "/run/shm",
 )
 # Secrets a root-run Studio (the Docker image) could otherwise hand a managed tool; the rest of /etc
 # (ld.so.cache, nsswitch, hosts, resolv.conf, ssl/certs) is what tool processes need.
