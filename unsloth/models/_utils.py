@@ -5790,15 +5790,18 @@ try:
 except:
     pass
 try:
-    # Aliased: the name `xformers` is bound once more below by `import xformers.ops.fmha as xformers`,
-    # and binding one name twice in this scope is merge damage scripts/lint_duplicate_definitions.py rejects.
-    import xformers as _xformers_module
+    # The name `xformers` must stay bound exactly once in this scope: `import xformers.ops.fmha
+    # as xformers` below is the only binding, since importing the name twice is the merge damage
+    # scripts/lint_duplicate_definitions.py rejects. The stand-in probe therefore reads the
+    # package through sys.modules once `from xformers import __version__` has imported it -
+    # the very same module object `import xformers` would have bound.
+    import sys
+
     from xformers import __version__ as xformers_version
 
     # Studio's Windows ROCm stand-in (_torchao_stub.py). Not its version: a real source tree is 0.0.0 too.
-    if hasattr(_xformers_module, "_unsloth_stub"):
+    if hasattr(sys.modules["xformers"], "_unsloth_stub"):
         raise ModuleNotFoundError("xformers is a stand-in", name = "xformers")
-    del _xformers_module
 
     # Xformers <= 0.0.32.post2 dispatches FA3 wrongly on Blackwell/RTX 50x: `capability >= (9, 0)` matches SM 10.0/11.0/12.0 and runs sm_90a kernels on non-Hopper GPUs (CUDA error in flash_fwd_launch_template.h:188). Fixed in 0.0.33 with `<= (9, 0)`; see facebookresearch/xformers#1329. is_available() as well as DEVICE_TYPE: a CUDA-built torch on a driverless host keeps DEVICE_TYPE at "cuda" and get_device_capability() would raise out of _lazy_init().
     if DEVICE_TYPE == "cuda" and torch.cuda.is_available():
