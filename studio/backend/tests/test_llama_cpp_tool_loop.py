@@ -2296,6 +2296,34 @@ def test_post_tool_stall_still_nudged_after_a_pre_tool_reprompt(monkeypatch):
     assert content_texts[-1] == "Final answer: the square is red."
 
 
+@pytest.mark.parametrize(
+    "reply, requests", [("Fixed the loop, all tests pass.", 2), ("Fixing the loop now.", 3)]
+)
+def test_a_thought_after_reply_and_record_is_not_nudged(monkeypatch, reply, requests):
+    streams = [
+        [
+            _sse({"content": reply}),
+            _tool_call_sse("update_memory", {"content": "loop fixed"}, "call_1"),
+            _done(),
+        ],
+        [_sse({"reasoning_content": "I'll wait for the next message."}), _done()],
+        [_sse({"content": "ANSWER"}), _done()],
+    ]
+    backend, payloads = _backend_and_payloads(monkeypatch, streams)
+    monkeypatch.setattr("core.inference.tools.execute_tool", lambda *_a, **_k: "Saved.")
+    tool = _web_search_tool()
+    tool["function"]["name"] = "update_memory"
+    _run_tool_loop(
+        backend,
+        [{"role": "user", "content": "Fix the loop."}],
+        [tool],
+        max_tool_iterations = 3,
+        nudge_tool_calls = True,
+    )
+
+    assert len(payloads) == requests
+
+
 def test_post_tool_reprompt_budget_is_one(monkeypatch):
     """The post-tool nudge fires once; a second stall is surrendered as the answer."""
 
@@ -2512,7 +2540,7 @@ def test_forced_turn_answer_with_an_intent_lead_in_survives_pre_tool(monkeypatch
         [_sse({"content": text}), _done()]
         for text in (
             "I will look that up for you.",
-            "Now I have the search results. The capital of Japan is Tokyo.",
+            "Now I see the search results. The capital of Japan is Tokyo.",
             "Now I can confirm it. Japan's capital city is Tokyo.",
             answer,
         )
@@ -7470,6 +7498,42 @@ def test_an_mcp_tool_search_leaves_a_budget_of_one_for_the_tool_it_found(monkeyp
     assert payloads[2]["tools"] == payloads[0]["tools"]
 
 
+@pytest.mark.parametrize("rounds", [1, 3])
+@pytest.mark.parametrize("remaining", [-14, 0, 1])
+def test_reclaim_tool_catalogue_only_after_a_result_fills_the_window(
+    monkeypatch, rounds, remaining
+):
+    first = [_tool_call_sse("web_search", {"query": "winning recording"}, "call_1"), _done()]
+    backend, payloads = _backend_and_payloads(
+        monkeypatch, [first, [_sse({"content": "Luther."}), _done()]]
+    )
+    backend._effective_context_length = 2048
+    calls = _record_tool_calls(monkeypatch, "The winning recording was Luther.")
+
+    def count(messages, _system, tools, **kwargs):
+        if any(m.get("role") == "tool" and "Luther" in m["content"] for m in messages):
+            return 2048 - remaining if tools else 920
+        return 1500
+
+    monkeypatch.setattr(backend, "count_chat_tokens", count)
+    events = _run_tool_loop(
+        backend,
+        [{"role": "user", "content": "Find the winner."}],
+        [_web_search_tool()],
+        context_overflow = "truncate_oldest",
+        max_tool_iterations = rounds,
+    )
+    assert len(calls) == 1
+    assert len(payloads) == 2
+    reply = payloads[-1]
+    assert any(
+        m.get("tool_call_id") == "call_1" and "Luther" in m["content"] for m in reply["messages"]
+    )
+    assert bool(reply.get("tools")) == (remaining > 0)
+    assert count(reply["messages"], None, reply.get("tools")) < 2048
+    assert any(e.get("text") == "Luther." for e in events)
+
+
 def test_budget_exhausted_final_pass_keeps_the_cached_tool_catalogue(monkeypatch):
     # Tools render at the top of the prompt, so dropping them on the final pass forces a full
     # reprocess.
@@ -8539,6 +8603,11 @@ def test_web_page_keeps_its_readable_tail_when_older_turns_can_compact(monkeypat
     elif case == "cap":
         assert delivered[0].startswith(page[:200])
         assert "truncated to 300 chars" in delivered[0]
+    elif case in ("threadless", "degraded"):
+        # The rolling fit compacts older turns once the page crosses the threshold (#25533).
+        assert delivered == [page]
+        assert any(event.get("dropped_messages") for event in events)
+        assert not any(event.get("checkpoint_started") for event in events)
     elif case != "last_call":
         assert len(delivered) == 1 and fact not in delivered[0]
         assert not any(event.get("checkpoint_started") for event in events)

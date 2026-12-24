@@ -482,6 +482,7 @@ def _producer_request(
     tz: str,
     loaded_only: bool = True,
 ) -> Request:
+    from core.inference.tool_time_zone import CHOSEN_ZONE_SCOPE_KEY
     from utils.current_date_prompt_settings import CURRENT_DATE_TIMEZONE_HEADER
     from utils.keyless_api_access import KEYLESS_ADMISSION_STATE_KEY
     from routes.inference import (
@@ -507,6 +508,7 @@ def _producer_request(
         "client": ("127.0.0.1", 0),
         "server": ("127.0.0.1", 0),
         "app": app,
+        CHOSEN_ZONE_SCOPE_KEY: True,
         "state": {
             "generation_cancel_event": cancel_event,
             "api_monitor_via_api_key": False,
@@ -719,6 +721,12 @@ def _model_fields(model: Optional[str], may_load: bool) -> tuple[dict, Optional[
         config = providers_db.get_provider(provider_id)
         if config is None or not config["is_enabled"]:
             raise RunFailed("connection_unavailable")
+        if config["provider_type"] == "claude_agent":
+            from core.inference.providers import CLAUDE_AGENT_OFF, claude_agent_enabled
+
+            # Allowed on purpose: the owner's task runs on the owner's own Claude login.
+            if not claude_agent_enabled():
+                raise RunFailed(None, CLAUDE_AGENT_OFF)
         # The proxy relays a stream:false provider body as is, so stream and collect the chunks.
         return (
             {

@@ -15,6 +15,7 @@ from typing import Any, Optional
 
 # Qwen/Hermes, Qwen3.5 XML and Gemma 4 live in core.tool_healing; this module adds the rest
 from core import tool_healing as _tool_healing
+from core.inference import stream_call_filter as _stream_call_filter
 from core.inference.relaxed_json import relaxed_allowed_at, relaxed_json_object, relaxed_object_end
 
 # Shared with tool_healing so every markerless parse path applies the same guard; wrapped and marker forms are unaffected.
@@ -136,14 +137,12 @@ BUDGET_EXHAUSTED_NUDGE = (
     "any more tools."
 )
 
-# The exact-args dup guard misses paraphrased re-searches, so also cap KB searches per turn
-RAG_MAX_SEARCHES_PER_TURN = 3
-# Retrieved passages land in the protected current exchange, so uncapped searches overflow.
 RAG_SEARCH_TOOLS = frozenset({"search_knowledge_base", "search_conversation"})
-RAG_SEARCH_CAP_NUDGE = (
-    "You have already searched the knowledge base several times this turn. "
-    "Do not search again. Answer the question using the passages already "
-    "retrieved above; if they do not contain the answer, say so plainly."
+# Exact-args dedup misses paraphrased re-searches; count consecutive searches that find nothing new.
+RAG_STALE_SEARCH_LIMIT = 3
+RAG_STALE_SEARCH_NUDGE = (
+    "\n\nYour last few searches found no new passages. Answer the question using "
+    "the passages you have; if they do not contain the answer, say so plainly."
 )
 
 
@@ -186,7 +185,10 @@ INTENT_SIGNAL = re.compile(
     r"|"
     r"\bhere['\u2019]?s (?:my |the |a )?(?:plan|approach)"
     r"|"
-    r"\b(?:now i|next i)\b"
+    # "Now I have both files in sync." is a result; "Now I have the search results." as the last words is not.
+    r"\b(?:now i|next i)\b(?!\s+have\b(?!\s+to\b)(?!\s+(?:enough|sufficient|everything|what|all\s+the"
+    r"|a\s+(?:clear|good|full|complete|better)|the\s+(?:\w+\s+)?(?:results?|info(?:rmation)?|data|details|contents?|context|output))"
+    r"\b[^.!?\n]*[.!:…\s]*\Z))"
     r")"
 )
 # Matches the GGUF default of 3 re-prompts; the safetensors and MLX loops inherit this cap from here.
@@ -247,9 +249,33 @@ def _mask_quote(match: re.Match) -> str:
     return (quoted[0] + first).ljust(len(quoted) - 1) + quoted[-1]
 
 
+# A promise about later replies ("I'll remember that", "from now on I'll ...") is not work left in this one.
+# "I'll save that for future chats" is, so after the promise's verb only habits ("keep", "be", ...) count.
+_LATER = (
+    r"\b(?:from\s+now\s+on|going\s+forward|(?<!the\s)next\s+time"
+    r"|in\s+(?:all\s+|any\s+)?future\s+(?:repl(?:y|ies)|answers?|messages?|sessions?|chats?|turns?))\b"
+)
+_STANDING_PROMISE = re.compile(
+    r"(?i)\b(?:i['’]ll|i\s+will)\s+(?:(?:also|always|definitely)\s+)?"
+    r"(?:remember\b(?!\s+to\b)|(?:keep|bear)\s+(?:that|this|it|them|these|those)\s+in\s+mind\b)"
+    r"(?![^.!?\n]*\b(?:and|then|by|let me|now)\b(?!\s+on\b))"
+    r"|(?<![^.!?\n])(?![^.!?\n]*\b(?:let me|now|sav(?:e|ing)|stor(?:e|ing)|memory)\b(?!\s+on\b))"
+    # A second "I'll" may be the work itself: "From now on I'll use tabs, and I'll update the file."
+    r"(?![^.!?\n]*\bi(?:['’]ll|\s+will)\b[^.!?\n]*\bi(?:['’]ll|\s+will|['’]m|\s+am)\b)"
+    r"(?:(?!\bi(?:['’]ll|\s+will|['’]m|\s+am)\b)[^.!?\n\"`“])*"
+    r"(?:\bi(?:['’]ll|\s+will)\s+(?:(?:also|always|definitely)\s+)?"
+    r"(?:keep(?!\s+an?\b)|be|avoid|stick|follow|do|answer|reply|respond)\b[^.!?\n\"`“]*)?"
+    + _LATER
+    + r"[^.!?\n]*"
+)
+
+
 def is_short_intent_without_action(text: str, *, shown: bool = True) -> bool:
     stripped = text.strip()
-    if not 0 < len(stripped) < REPROMPT_MAX_CHARS or INTENT_SIGNAL.search(stripped) is None:
+    if not 0 < len(stripped) < REPROMPT_MAX_CHARS:
+        return False
+    stripped = _STANDING_PROMISE.sub("", stripped).strip()
+    if INTENT_SIGNAL.search(stripped) is None:
         return False
     # A nudge would answer a shown request as yes, even with "(yes/no)" after it (#21660); reasoning-only is still nudged.
     tail = stripped if shown else ""
@@ -276,6 +302,37 @@ def is_short_intent_without_action(text: str, *, shown: bool = True) -> bool:
         tail = tail[:start].rstrip()
         masked = masked[: len(tail)]
     return True
+
+
+# Their results tell the user nothing, so a reply written before them can stand as the answer.
+_RECORD_ONLY_TOOLS = frozenset({"edit_file", "update_memory", "update_todos", "create_skill"})
+_NARRATION = re.compile(
+    r"(?i)(?:^|[.!?\n])\s*(?:now\s+)?[a-z]+ing\b(?:[^.!?\n]|[.!?](?=\w))*[.!?…]*\Z|(?:[:…]|\.\.\.)\Z"
+)
+
+
+def answered_before_tools(conversation, reply: str | None = None) -> bool:
+    """The last tool round came with a finished reply and only recorded something, so a turn that
+    then only thinks has nothing left to say. ``reply`` overrides the replayed text."""
+    index = len(conversation)
+    while index and conversation[index - 1].get("role") == "tool":
+        index -= 1
+        result = str(conversation[index].get("content") or "").lstrip()
+        if result.startswith(TOOL_ERROR_PREFIXES):
+            return False
+        if result.startswith("Task list updated:") and "All steps are done." not in result:
+            return False
+    if index in (0, len(conversation)):
+        return False
+    message = conversation[index - 1]
+    names = {(call.get("function") or {}).get("name") for call in message.get("tool_calls") or []}
+    if not names or not names <= _RECORD_ONLY_TOOLS:
+        return False
+    text = message.get("content") if reply is None else reply
+    if not isinstance(text, str):
+        return False
+    text = re.sub(r"(?s)<think>.*?(?:</think>|\Z)", "", text).strip()
+    return bool(text) and not is_short_intent_without_action(text) and not _NARRATION.search(text)
 
 
 # Leading marks are kept unless quotes/brackets, so ".NET", "C++" and "C#" stay distinct.
@@ -371,11 +428,9 @@ def reasoning_cap_spent_message(max_tokens: Optional[int] = None) -> str:
 
 
 def continue_after_length_message() -> str:
-    """Appended when a turn ends mid-reasoning: act now; more thinking would repeat the ending."""
     return (
-        "You ran out of room while thinking, so nothing was produced. Stop thinking and "
-        "act: call a tool or answer now. If it will not all fit, deliver the first part "
-        "and continue after."
+        "The previous turn reached the context limit during reasoning. Continue the user's "
+        "task from the progress above. Check existing results before repeating any work."
     )
 
 
@@ -1709,22 +1764,38 @@ _MENTION_CALL = re.compile(r"call(?<!\wcall)\s*(?=:|\Z)")
 class _StreamTagMentions:
     """Unchanged only while all triggers sit inside completed mentions; closed spans stay closed."""
 
-    __slots__ = ("seen", "resume", "checks", "misses", "hits")
+    __slots__ = ("seen", "resume", "checks", "misses", "hits", "names", "local")
 
     def __init__(self):
         self.seen = self.checks = self.misses = self.hits = 0
         self.resume = -1
+        self.names = None
+        self.local = (
+            _stream_call_filter.MentionFloor() if _stream_call_filter.STREAM_CALL_NAME else None
+        )
 
     def _clean(self, text: str, start: int) -> bool:
-        if any(text.find(s, start) >= 0 for s in _MENTION_TRIGGERS):
-            return False
-        # A Gemma colon can follow arbitrarily much whitespace. Keep a pending word in range.
-        call = _MENTION_CALL.search(text, start)
-        if call is not None and call.end() < len(text):
-            return False
-        self.resume = max(start, len(text) - _PLAIN_ARGS_OVERLAP)
-        if call is not None:
-            self.resume = min(self.resume, call.start())
+        if _stream_call_filter.STREAM_CALL_NAME:
+            ok, resume = _stream_call_filter.mention_clean_fast(
+                text,
+                start,
+                self.names,
+                overlap = _PLAIN_ARGS_OVERLAP,
+                function_pos = _stream_function_pos,
+            )
+            if not ok:
+                return False
+        else:
+            if any(text.find(s, start) >= 0 for s in _MENTION_TRIGGERS):
+                return False
+            # A Gemma colon can follow any amount of whitespace, so keep a pending ``call`` in range.
+            call = _MENTION_CALL.search(text, start)
+            if call is not None and call.end() < len(text):
+                return False
+            resume = max(start, len(text) - _PLAIN_ARGS_OVERLAP)
+            if call is not None:
+                resume = min(resume, call.start())
+        self.resume = resume
         self.hits += 1
         if self.hits == 1:
             import logging
@@ -1735,12 +1806,18 @@ class _StreamTagMentions:
         old, self.seen = self.seen, len(text)
         if self.resume >= 0 and self._clean(text, self.resume):
             return True
+        local = self.local
+        if local is not None and self.resume >= 0:
+            # Everything before ``resume`` is clean, so its whole lines can settle.
+            local.advance(text, self.resume)
         self.resume = -1
         # 16 misses in a row (real markup) stop all checks; a new mention needs a new backtick.
         if self.misses >= 16 or text.find("`", old) < 0:
             return False
         self.checks += 1
         self.misses += 1
+        if local is not None and local.usable:
+            return self._unchanged_from_floor(text, local)
         spans = _tool_healing.tag_mention_spans(text)
         if not spans or _BLOCKED_BODY_MASK in text:
             return False
@@ -1754,6 +1831,27 @@ class _StreamTagMentions:
         if not self._clean("".join(parts), 0):
             return False
         self.resume = max(prev, self.resume)
+        self.misses = 0
+        return True
+
+    def _unchanged_from_floor(self, text: str, local) -> bool:
+        floor = local.floor
+        sub = text[floor:]
+        spans = [(lo + floor, hi + floor) for lo, hi in _tool_healing.tag_mention_spans(sub)]
+        local.spans = spans
+        if not (spans or local.settled_spans) or _BLOCKED_BODY_MASK in text:
+            return False
+        parts = [text[:floor]]
+        prev = floor
+        for lo, hi in spans:
+            parts.append(text[prev:lo])
+            parts.append(" " * (hi - lo))
+            prev = hi
+        parts.append(text[prev:])
+        if not self._clean("".join(parts), floor):
+            return False
+        last = spans[-1][1] if spans else local.settled_end
+        self.resume = max(last, self.resume)
         self.misses = 0
         return True
 
@@ -1884,6 +1982,7 @@ class StreamingMarkupStripper:
         "_seen_tail",
         "_mentions",
         "_args_checked",
+        "_pipe_checked",
         "_gate_on",
         "_gate_out",
         "_gate_dead",
@@ -1918,7 +2017,16 @@ class StreamingMarkupStripper:
         self._open_scanned = 0
         # Length and both end samples of the last buffer, never the buffer itself: see ``_note``
         self._mentions = _StreamTagMentions() if _STREAM_TAG_MENTIONS else None
+        if self._mentions is not None:
+            self._mentions.names = self._enabled_tool_names
         self._args_checked = 0 if _STREAM_SCAN_FAST and _STREAM_PLAIN_ARGS else -1
+        self._pipe_checked = (
+            0
+            if _STREAM_NONCALL_MARKERS
+            and _STREAM_SCAN_FAST
+            and _stream_call_filter.STREAM_PIPE_CALLS
+            else -1
+        )
         self._seen_len = -1
         self._seen_head = ""
         self._seen_mid = ""
@@ -2146,6 +2254,12 @@ class StreamingMarkupStripper:
                 return out
 
         if self._degenerate:
+            # Keep the original first sentinel and settled prefix. A later
+            # mention or partial opener must see exactly the same history.
+            if not self._floor and self._pipe_checked >= 0:
+                self._pipe_checked = _stream_call_filter.pipe_text_until(self._pipe_checked, text)
+                if self._pipe_checked == len(text):
+                    return self._unchanged(text)
             # Guard on ``_floor``: with nothing settled both arms match, so the check would only add two scans.
             if self._floor and not self._needs_whole_buffer(text):
                 seg = self._full_strip(text[self._floor :])

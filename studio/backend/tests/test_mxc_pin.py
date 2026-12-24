@@ -12,6 +12,8 @@ import pytest
 
 from core.inference import mxc_runtime
 
+from ._sparse_file import extend_sparse
+
 
 @pytest.fixture(autouse = True)
 def _no_npm_registry_env(monkeypatch):
@@ -162,7 +164,7 @@ def test_the_selector_picks_one_pin_from_the_os_facts(monkeypatch, release, api,
 def test_a_release_the_probe_demoted_gets_the_fallback_whatever_the_api_set_says(monkeypatch, api):
     chosen, reason = mxc_runtime.choose_pin((1, 26200, 10251), api, frozenset({_PRIMARY.version}))
     assert chosen is _LEGACY
-    assert "failed its probe" in reason
+    assert reason.startswith("the built-in container failed its probe on ")
 
 
 def test_the_selector_never_picks_an_older_base_container_pin():
@@ -218,7 +220,7 @@ def _managed_files(
     for kind, name in mxc_runtime._ARTIFACT_NAMES.items():
         if (architecture, kind) in pin.artifacts and (kind == "exec" or prep):
             with open(tmp_path / name, "wb") as handle:
-                handle.truncate(pin.artifacts[(architecture, kind)][1])
+                extend_sparse(handle, pin.artifacts[(architecture, kind)][1])
 
 
 @pytest.mark.parametrize("architecture", ["x86_64", "arm64"])
