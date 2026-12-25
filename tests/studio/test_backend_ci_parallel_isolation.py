@@ -272,6 +272,12 @@ BENIGN_TIMING = {
     # 60 s poll deadlines for the idle-time compile to finish: descheduling only delays the poll.
     ("test_video_batch_resident_compile.py", "_wait"),
     ("test_video_batch_resident_compile.py", "_wait_ready"),
+    # A 30 s poll deadline for the OCR queue to reach the vision stage: descheduling only delays
+    # the poll, it cannot make the readiness condition false.
+    ("test_rag_upload_progress.py", "test_scans_wait_for_the_vision_model_before_their_request_starts"),
+    # A 240 s poll deadline for a spawned worker to reach its ready barrier: descheduling only
+    # delays the poll, and the barrier itself is what the test then asserts on.
+    ("test_training_worker_leftovers.py", "running"),
 }
 
 

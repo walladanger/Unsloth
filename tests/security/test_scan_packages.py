@@ -2265,6 +2265,36 @@ FIRST_PARTY_DIGEST_PINNED = {"unsloth-zoo"}
 PYPROJECT_BOUNDED_RANGE_ALLOWED = {"torch"}
 
 
+# `Marker.evaluate` merges the environment it is handed on top of the host's own
+# `default_environment()`, so a partial `{"python_version": ...}` environment silently
+# answers platform questions with the RUNNING machine's platform: extras.txt gates
+# scikit-learn with `sys_platform != "win32"`, which is True on the Linux CI runners and
+# False on Windows, flipping this guard's verdict per host. The coverage question below is
+# about the `python_version` dimension only, so every other environment name is pinned to
+# one fixed, representative POSIX platform before evaluating.
+_MARKER_ENV = {
+    "implementation_name": "cpython",
+    "implementation_version": "3.9.0",
+    "os_name": "posix",
+    "platform_machine": "x86_64",
+    "platform_release": "0",
+    "platform_system": "Linux",
+    "platform_version": "#0",
+    "platform_python_implementation": "CPython",
+    "sys_platform": "linux",
+}
+
+
+def _marker_covers_python(marker, python: str) -> bool:
+    """Whether a requirement marker admits `python`, independent of the machine running the suite."""
+    if marker is None:
+        return True
+    environment = dict(_MARKER_ENV)
+    environment["python_version"] = python
+    environment["python_full_version"] = f"{python}.0"
+    return marker.evaluate(environment)
+
+
 def test_digest_pinned_packages_are_pinned_on_every_supported_python():
     """A digest-pinned third-party package must be `==` pinned on every Python we support.
 
@@ -2338,7 +2368,7 @@ def test_digest_pinned_packages_are_pinned_on_every_supported_python():
             )
             marker = requirement.marker
             for python in pythons:
-                if marker is None or marker.evaluate({"python_version": python}):
+                if _marker_covers_python(marker, python):
                     covered.setdefault(pkg, set()).add(python)
             continue
         exact = (
@@ -2352,7 +2382,7 @@ def test_digest_pinned_packages_are_pinned_on_every_supported_python():
             continue
         marker = requirement.marker
         for python in pythons:
-            if marker is None or marker.evaluate({"python_version": python}):
+            if _marker_covers_python(marker, python):
                 covered.setdefault(pkg, set()).add(python)
 
     assert not floating, (
@@ -2591,15 +2621,41 @@ def test_the_fixtures_are_published_atomically() -> None:
     )
 
     import hashlib
+    import io
+    import tarfile
+    import zipfile
+
+    def _canonical_digest(name: str) -> str:
+        """sha256 over the decompressed members (name + bytes), not the compressed container.
+
+        The DEFLATE stream depends on the interpreter's zlib build -- Python 3.14 ships
+        zlib-ng, whose output for these members differs from the classic zlib that produced
+        the reviewed digests -- so pinning the raw archive bytes fails this guard on a
+        toolchain change that produces identical content. What must stay deterministic is
+        the content: same members, same names, same bytes, which is also what the scanner
+        actually reads. The pinned values below are the canonical digests of the archives
+        as committed before 0a12e131e5 stopped committing them.
+        """
+        raw = (FIXTURES / name).read_bytes()
+        parts = []
+        if zipfile.is_zipfile(io.BytesIO(raw)):
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                for info in sorted(zf.infolist(), key = lambda i: i.filename):
+                    parts.append(info.filename.encode() + b"\0" + zf.read(info) + b"\0")
+        else:
+            with tarfile.open(fileobj = io.BytesIO(raw)) as tf:
+                for member in sorted(tf.getmembers(), key = lambda m: m.name):
+                    parts.append(member.name.encode() + b"\0" + tf.extractfile(member).read() + b"\0")
+        return hashlib.sha256(b"".join(parts)).hexdigest()
 
     for name, digest in (
-        ("malicious_wheel.whl", "fe6927b5"),
-        ("clean_wheel.whl", "0c327818"),
-        ("malicious_sdist.tar.gz", "7516530a"),
+        ("malicious_wheel.whl", "65ca90d7"),
+        ("clean_wheel.whl", "b2bbcedc"),
+        ("malicious_sdist.tar.gz", "27fb4353"),
     ):
-        got = hashlib.sha256((FIXTURES / name).read_bytes()).hexdigest()
+        got = _canonical_digest(name)
         assert got.startswith(digest), (
-            f"{name} now hashes {got[:8]}, not {digest}. These bytes are the same ones that were "
+            f"{name} now hashes {got[:8]}, not {digest}. These are the same members that were "
             f"committed before they were generated; a change here means the archives are no longer "
             f"deterministic and the atomic publish above no longer guarantees equivalence."
         )
