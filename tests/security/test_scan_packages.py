@@ -2645,7 +2645,9 @@ def test_the_fixtures_are_published_atomically() -> None:
         else:
             with tarfile.open(fileobj = io.BytesIO(raw)) as tf:
                 for member in sorted(tf.getmembers(), key = lambda m: m.name):
-                    parts.append(member.name.encode() + b"\0" + tf.extractfile(member).read() + b"\0")
+                    parts.append(
+                        member.name.encode() + b"\0" + tf.extractfile(member).read() + b"\0"
+                    )
         return hashlib.sha256(b"".join(parts)).hexdigest()
 
     for name, digest in (
