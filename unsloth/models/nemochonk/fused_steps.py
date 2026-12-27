@@ -1,21 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present Daniel Han-Chen & the Unsloth team. All rights reserved.
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""The work between NemoChonk's matrix products in one kernel per step, for training with frozen norms and gates.
-
-Per layer the residual streams, the norms and the linear attention's convolution, activation and normalization read
-and write about 19 GB per 2,000 tokens as separate float32 operations, and about 3 GB fused. Values stay in float32
-until the end of a step, so each step rounds once. UNSLOTH_NEMOCHONK_FUSED_STEPS=0 turns it off."""
+"""Fuses the steps between NemoChonk's matrix products, for training with frozen norms and gates."""
 
 import contextlib
 import functools
@@ -36,7 +22,7 @@ try:
     import triton.language as tl
 
     @triton.jit
-    def _gate(LOGIT, s, DT: tl.constexpr):
+    def _gate(LOGIT, s, DT: tl.constexpr):  # DT: dtype of the streams, which the gate is rounded to
         x = tl.load(LOGIT + s).to(tl.float32)
         return (1.0 / (1.0 + tl.exp(-x))).to(DT).to(tl.float32)
 
@@ -238,7 +224,16 @@ try:
         tl.store(DX + row * WIDTH + c, dx.to(DX.dtype.element_ty), mask = mask)
 
     @triton.jit
-    def _gated_norm_kernel(X, GATE, WEIGHT, Y, H, EPS, R: tl.constexpr, DV: tl.constexpr):
+    def _gated_norm_kernel(
+        X,
+        GATE,
+        WEIGHT,
+        Y,
+        H,
+        EPS,
+        R: tl.constexpr,  # rows of X per output row; the last one is read
+        DV: tl.constexpr,  # values per head, one normalization
+    ):
         row, h = tl.program_id(0).to(tl.int64), tl.program_id(1)
         i = h * DV + tl.arange(0, DV)
         x = tl.load(X + (row * R + R - 1) * H * DV + i).to(tl.float32)
