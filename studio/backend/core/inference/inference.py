@@ -873,8 +873,7 @@ def _prompt_layers(module):
 
 
 def _wait_for_earlier_layer(passed: list, device) -> None:
-    """Python queues a whole prompt long before the card has read it, so a stop would come too late.
-    One layer stays queued ahead, so the card never waits."""
+    """Keep one layer queued ahead: the card never waits, and a stop is not delayed by a queued prompt."""
     backend = getattr(torch, device.type, None) if device is not None else None
     # torch.mps has events but no streams.
     if device is None or device.type == "cpu" or not hasattr(backend, "current_stream"):
@@ -895,8 +894,7 @@ def _drop_static_cache(model) -> None:
 
 @contextlib.contextmanager
 def _stoppable_prompt(model, events):
-    """Stopping criteria first run after a token, so check for a stop before each layer that reads
-    the prompt. Every hook removes itself as it runs: the decode steps have none."""
+    """Stopping criteria first run after a token: check before each prompt layer; hooks remove themselves."""
     hooks, passed = {}, []
 
     def before_layer(layer, args, kwargs):
@@ -2043,6 +2041,7 @@ class InferenceBackend:
 
         # Same profile as the renderer; catalog must be safe under every template this turn may use.
         from core.inference.chat_template_helpers import (
+            calls_are_plain_json,
             mapped_chat_template,
             markup_for_tokenizer,
             renderable_tool_catalog,
@@ -2065,6 +2064,8 @@ class InferenceBackend:
                 active_model_name = self.active_model_name,
                 template = _mapped_tpl,
             ),
+            # After the catalog, which resolves the native template.
+            calls_in_plain_json = calls_are_plain_json(_model_info, tools, _mapped_tpl),
             single_turn = _single_turn,
             messages = initial,
             tools = tools,
