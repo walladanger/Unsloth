@@ -6,9 +6,7 @@ on:
   push:
     # Not on main merges (too costly); the daily cron publishes main.
     tags: ['v*']
-  schedule:
-    # Off the hour: on-the-hour cron runs queue behind the global peak and can be dropped.
-    - cron: '17 18 * * *'
+  # Forks do not publish nightly images by default. Use workflow_dispatch when configured.
   workflow_dispatch:
     inputs:
       unsloth_ref:
