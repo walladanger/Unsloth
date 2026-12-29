@@ -253,6 +253,11 @@ BENIGN_TIMING = {
     # A 240 s poll deadline for a spawned worker to reach its ready barrier: descheduling only
     # delays the poll, and the barrier itself is what the test then asserts on.
     ("test_training_worker_leftovers.py", "running"),
+    # CPU time, which stands still while descheduled.
+    (
+        "test_command_checks_grow_with_the_text.py",
+        "test_twice_the_text_is_not_four_times_the_work",
+    ),
 }
 
 
